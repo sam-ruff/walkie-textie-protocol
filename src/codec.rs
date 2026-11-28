@@ -6,7 +6,7 @@
 
 use crate::types::{
     BoxStatus, CapacityError, Command, CommandId, Response, ResponseId, ResponseStatus,
-    MAX_BOX_NAME,
+    WifiSecurity, MAX_BOX_NAME,
 };
 use crate::{MAX_FRAME_SIZE, PROTOCOL_VERSION};
 use crc::{Crc, CRC_16_XMODEM};
@@ -101,21 +101,44 @@ pub fn encode_command(command: &Command) -> Vec<u8, MAX_FRAME_SIZE> {
 // BoxStatus payload, all integers little-endian:
 // [layout:u8][flags:u8][satellites:u8][battery:u8][clients:u8][lat_e7:i32][lon_e7:i32]
 // [ssid_len:u8][ssid][host_len:u8][hostname]
+// layout 2 appends [security:u8][bssid:6]
 // 0xFF means unknown for satellites and battery. Later layouts only append, so
 // a parser ignores bytes it does not know.
-const BOX_STATUS_LAYOUT: u8 = 1;
+const BOX_STATUS_LAYOUT: u8 = 2;
+const FIRST_LAYOUT: u8 = 1;
+const LAYOUT_WIFI_DETAILS: u8 = 2;
 const BOX_UNKNOWN: u8 = 0xFF;
 const FLAG_GPS_FIX: u8 = 1 << 0;
 const FLAG_POSITION: u8 = 1 << 1;
 const FLAG_CARD_OK: u8 = 1 << 2;
 const FLAG_WIFI_ON: u8 = 1 << 3;
+const FLAG_BSSID: u8 = 1 << 4;
+
+fn security_byte(security: WifiSecurity) -> u8 {
+    match security {
+        WifiSecurity::Unknown => 0,
+        WifiSecurity::Open => 1,
+        WifiSecurity::Wpa2 => 2,
+        WifiSecurity::Wpa3 => 3,
+    }
+}
+
+fn security_from_byte(byte: u8) -> WifiSecurity {
+    match byte {
+        1 => WifiSecurity::Open,
+        2 => WifiSecurity::Wpa2,
+        3 => WifiSecurity::Wpa3,
+        _ => WifiSecurity::Unknown,
+    }
+}
 
 fn encode_box_status(status: &BoxStatus) -> Vec<u8, MAX_FRAME_SIZE> {
     let flag = |on: bool, bit: u8| if on { bit } else { 0 };
     let flags = flag(status.gps_fix, FLAG_GPS_FIX)
         | flag(status.position_e7.is_some(), FLAG_POSITION)
         | flag(status.card_ok, FLAG_CARD_OK)
-        | flag(status.wifi_on, FLAG_WIFI_ON);
+        | flag(status.wifi_on, FLAG_WIFI_ON)
+        | flag(status.wifi_bssid.is_some(), FLAG_BSSID);
     let (lat, lon) = status.position_e7.unwrap_or((0, 0));
     let mut payload: Vec<u8, MAX_FRAME_SIZE> = Vec::new();
     let _ = payload.extend_from_slice(&[
@@ -131,6 +154,8 @@ fn encode_box_status(status: &BoxStatus) -> Vec<u8, MAX_FRAME_SIZE> {
         let _ = payload.push(text.len() as u8);
         let _ = payload.extend_from_slice(text.as_bytes());
     }
+    let _ = payload.push(security_byte(status.wifi_security));
+    let _ = payload.extend_from_slice(&status.wifi_bssid.unwrap_or_default());
     payload
 }
 
@@ -151,7 +176,7 @@ fn read_name(
 
 fn parse_box_status(payload: &[u8]) -> Result<BoxStatus, ParseError> {
     const FIXED: usize = 13;
-    if payload.len() < FIXED || payload[0] < BOX_STATUS_LAYOUT {
+    if payload.len() < FIXED || payload[0] < FIRST_LAYOUT {
         return Err(ParseError::BadPayload);
     }
     let known = |byte: u8| (byte != BOX_UNKNOWN).then_some(byte);
@@ -159,7 +184,18 @@ fn parse_box_status(payload: &[u8]) -> Result<BoxStatus, ParseError> {
     let lat = i32::from_le_bytes([payload[5], payload[6], payload[7], payload[8]]);
     let lon = i32::from_le_bytes([payload[9], payload[10], payload[11], payload[12]]);
     let (wifi_ssid, next) = read_name(payload, FIXED)?;
-    let (hostname, _) = read_name(payload, next)?;
+    let (hostname, next) = read_name(payload, next)?;
+    let (wifi_security, wifi_bssid) = if payload[0] >= LAYOUT_WIFI_DETAILS {
+        let details = payload.get(next..next + 7).ok_or(ParseError::BadPayload)?;
+        let mut bssid = [0u8; 6];
+        bssid.copy_from_slice(&details[1..]);
+        (
+            security_from_byte(details[0]),
+            (flags & FLAG_BSSID != 0).then_some(bssid),
+        )
+    } else {
+        (WifiSecurity::Unknown, None)
+    };
     Ok(BoxStatus {
         gps_fix: flags & FLAG_GPS_FIX != 0,
         position_e7: (flags & FLAG_POSITION != 0).then_some((lat, lon)),
@@ -170,6 +206,8 @@ fn parse_box_status(payload: &[u8]) -> Result<BoxStatus, ParseError> {
         wifi_clients: payload[4],
         wifi_ssid,
         hostname,
+        wifi_security,
+        wifi_bssid,
     })
 }
 
@@ -503,6 +541,8 @@ mod tests {
             wifi_clients: 2,
             wifi_ssid: name("World Box"),
             hostname: name("world.local"),
+            wifi_security: WifiSecurity::Wpa2,
+            wifi_bssid: Some([0x86, 0xC7, 0xBB, 0x18, 0x36, 0x74]),
         }
     }
 
@@ -531,23 +571,39 @@ mod tests {
     fn kat_box_status_payload() {
         let raw = cobs_decode(&encode_response(&Response::BoxStatus(full_status()))).unwrap();
         let payload = &raw[4..raw.len() - 2];
-        let mut expected = std::vec![1, 0b1111, 9, 87, 2];
+        let mut expected = std::vec![2, 0b11111, 9, 87, 2];
         expected.extend_from_slice(&514_816_000i32.to_le_bytes());
         expected.extend_from_slice(&(-31_791_000i32).to_le_bytes());
         expected.push(9);
         expected.extend_from_slice(b"World Box");
         expected.push(11);
         expected.extend_from_slice(b"world.local");
+        expected.extend_from_slice(&[2, 0x86, 0xC7, 0xBB, 0x18, 0x36, 0x74]);
         assert_eq!(payload, expected.as_slice());
     }
 
     #[test]
     fn box_status_ignores_bytes_from_later_layouts() {
         let mut payload = encode_box_status(&full_status());
-        payload[0] = 2;
+        payload[0] = 3;
         payload.extend_from_slice(&[0xAA, 0xBB]).unwrap();
         let raw = build_raw(ResponseId::BoxStatus as u8, &payload);
         assert_eq!(parse_response(&raw), Ok(Response::BoxStatus(full_status())));
+    }
+
+    #[test]
+    fn box_status_from_the_first_layout_has_no_wifi_details() {
+        let mut payload = encode_box_status(&full_status());
+        payload.truncate(payload.len() - 7);
+        payload[0] = 1;
+        payload[1] &= !FLAG_BSSID;
+        let raw = build_raw(ResponseId::BoxStatus as u8, &payload);
+        let expected = BoxStatus {
+            wifi_security: WifiSecurity::Unknown,
+            wifi_bssid: None,
+            ..full_status()
+        };
+        assert_eq!(parse_response(&raw), Ok(Response::BoxStatus(expected)));
     }
 
     #[test]

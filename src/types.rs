@@ -197,6 +197,17 @@ impl Response {
 /// Longest WiFi network name or hostname carried in [`BoxStatus`].
 pub const MAX_BOX_NAME: usize = 32;
 
+/// How the box's WiFi is protected, so the phone asks for exactly that network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WifiSecurity {
+    /// Sent by boxes from before this was reported.
+    #[default]
+    Unknown,
+    Open,
+    Wpa2,
+    Wpa3,
+}
+
 /// What a World Box reports about itself, so the app can show it and find the
 /// box's WiFi for the map. The WiFi password is never sent: Bluetooth here is
 /// not encrypted.
@@ -215,6 +226,9 @@ pub struct BoxStatus {
     pub wifi_ssid: heapless::String<MAX_BOX_NAME>,
     /// Where the map is served, such as `world.local`.
     pub hostname: heapless::String<MAX_BOX_NAME>,
+    pub wifi_security: WifiSecurity,
+    /// The access point's MAC address, so the phone can join that exact radio.
+    pub wifi_bssid: Option<[u8; 6]>,
 }
 
 /// A payload exceeded [`MAX_LORA_PAYLOAD`].
