@@ -32,6 +32,6 @@ pub use codec::{
 };
 pub use framing::FrameAccumulator;
 pub use types::{
-    BoxStatus, CapacityError, Command, CommandId, Response, ResponseId, ResponseStatus,
-    WifiSecurity, MAX_BOX_NAME,
+    BoxFeatures, BoxStatus, CapacityError, Command, CommandId, Response, ResponseId,
+    ResponseStatus, WifiSecurity, MAX_BOX_NAME,
 };

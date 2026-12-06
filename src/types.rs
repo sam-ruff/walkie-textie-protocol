@@ -208,6 +208,18 @@ pub enum WifiSecurity {
     Wpa3,
 }
 
+/// What a World Box offers, so the app shows only what it has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BoxFeatures {
+    pub maps: bool,
+    pub routing: bool,
+    /// Place search on the map
+    pub search: bool,
+    pub wiki: bool,
+    /// Walkie Textie relays messages over LoRa
+    pub messaging: bool,
+}
+
 /// What a World Box reports about itself, so the app can show it and find the
 /// box's WiFi for the map. The WiFi password is never sent: Bluetooth here is
 /// not encrypted.
@@ -229,6 +241,8 @@ pub struct BoxStatus {
     pub wifi_security: WifiSecurity,
     /// The access point's MAC address, so the phone can join that exact radio.
     pub wifi_bssid: Option<[u8; 6]>,
+    /// `None` from boxes made before features were reported.
+    pub features: Option<BoxFeatures>,
 }
 
 /// A payload exceeded [`MAX_LORA_PAYLOAD`].

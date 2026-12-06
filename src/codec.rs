@@ -5,8 +5,8 @@
 //! trailing `0x00` delimiter.
 
 use crate::types::{
-    BoxStatus, CapacityError, Command, CommandId, Response, ResponseId, ResponseStatus,
-    WifiSecurity, MAX_BOX_NAME,
+    BoxFeatures, BoxStatus, CapacityError, Command, CommandId, Response, ResponseId,
+    ResponseStatus, WifiSecurity, MAX_BOX_NAME,
 };
 use crate::{MAX_FRAME_SIZE, PROTOCOL_VERSION};
 use crc::{Crc, CRC_16_XMODEM};
@@ -102,11 +102,20 @@ pub fn encode_command(command: &Command) -> Vec<u8, MAX_FRAME_SIZE> {
 // [layout:u8][flags:u8][satellites:u8][battery:u8][clients:u8][lat_e7:i32][lon_e7:i32]
 // [ssid_len:u8][ssid][host_len:u8][hostname]
 // layout 2 appends [security:u8][bssid:6]
+// layout 3 appends [features:u8], all zero when the box does not know them
 // 0xFF means unknown for satellites and battery. Later layouts only append, so
 // a parser ignores bytes it does not know.
-const BOX_STATUS_LAYOUT: u8 = 2;
+const BOX_STATUS_LAYOUT: u8 = 3;
 const FIRST_LAYOUT: u8 = 1;
 const LAYOUT_WIFI_DETAILS: u8 = 2;
+const LAYOUT_FEATURES: u8 = 3;
+const FEATURE_MAPS: u8 = 1 << 0;
+const FEATURE_ROUTING: u8 = 1 << 1;
+const FEATURE_SEARCH: u8 = 1 << 2;
+const FEATURE_WIKI: u8 = 1 << 3;
+const FEATURE_MESSAGING: u8 = 1 << 4;
+/// Set whenever the features byte means something.
+const FEATURES_KNOWN: u8 = 1 << 7;
 const BOX_UNKNOWN: u8 = 0xFF;
 const FLAG_GPS_FIX: u8 = 1 << 0;
 const FLAG_POSITION: u8 = 1 << 1;
@@ -156,7 +165,31 @@ fn encode_box_status(status: &BoxStatus) -> Vec<u8, MAX_FRAME_SIZE> {
     }
     let _ = payload.push(security_byte(status.wifi_security));
     let _ = payload.extend_from_slice(&status.wifi_bssid.unwrap_or_default());
+    let _ = payload.push(status.features.map_or(0, features_byte));
     payload
+}
+
+fn features_byte(features: BoxFeatures) -> u8 {
+    let flag = |on: bool, bit: u8| if on { bit } else { 0 };
+    FEATURES_KNOWN
+        | flag(features.maps, FEATURE_MAPS)
+        | flag(features.routing, FEATURE_ROUTING)
+        | flag(features.search, FEATURE_SEARCH)
+        | flag(features.wiki, FEATURE_WIKI)
+        | flag(features.messaging, FEATURE_MESSAGING)
+}
+
+fn features_from_byte(byte: u8) -> Option<BoxFeatures> {
+    if byte & FEATURES_KNOWN == 0 {
+        return None;
+    }
+    Some(BoxFeatures {
+        maps: byte & FEATURE_MAPS != 0,
+        routing: byte & FEATURE_ROUTING != 0,
+        search: byte & FEATURE_SEARCH != 0,
+        wiki: byte & FEATURE_WIKI != 0,
+        messaging: byte & FEATURE_MESSAGING != 0,
+    })
 }
 
 /// Reads a length-prefixed string at `at`, returning it and the offset after it.
@@ -196,6 +229,12 @@ fn parse_box_status(payload: &[u8]) -> Result<BoxStatus, ParseError> {
     } else {
         (WifiSecurity::Unknown, None)
     };
+    let features = if payload[0] >= LAYOUT_FEATURES {
+        let byte = *payload.get(next + 7).ok_or(ParseError::BadPayload)?;
+        features_from_byte(byte)
+    } else {
+        None
+    };
     Ok(BoxStatus {
         gps_fix: flags & FLAG_GPS_FIX != 0,
         position_e7: (flags & FLAG_POSITION != 0).then_some((lat, lon)),
@@ -208,6 +247,7 @@ fn parse_box_status(payload: &[u8]) -> Result<BoxStatus, ParseError> {
         hostname,
         wifi_security,
         wifi_bssid,
+        features,
     })
 }
 
@@ -543,6 +583,13 @@ mod tests {
             hostname: name("world.local"),
             wifi_security: WifiSecurity::Wpa2,
             wifi_bssid: Some([0x86, 0xC7, 0xBB, 0x18, 0x36, 0x74]),
+            features: Some(BoxFeatures {
+                maps: true,
+                routing: true,
+                search: false,
+                wiki: true,
+                messaging: false,
+            }),
         }
     }
 
@@ -571,7 +618,7 @@ mod tests {
     fn kat_box_status_payload() {
         let raw = cobs_decode(&encode_response(&Response::BoxStatus(full_status()))).unwrap();
         let payload = &raw[4..raw.len() - 2];
-        let mut expected = std::vec![2, 0b11111, 9, 87, 2];
+        let mut expected = std::vec![3, 0b11111, 9, 87, 2];
         expected.extend_from_slice(&514_816_000i32.to_le_bytes());
         expected.extend_from_slice(&(-31_791_000i32).to_le_bytes());
         expected.push(9);
@@ -579,28 +626,54 @@ mod tests {
         expected.push(11);
         expected.extend_from_slice(b"world.local");
         expected.extend_from_slice(&[2, 0x86, 0xC7, 0xBB, 0x18, 0x36, 0x74]);
+        expected.push(0b1000_1011);
         assert_eq!(payload, expected.as_slice());
     }
 
     #[test]
     fn box_status_ignores_bytes_from_later_layouts() {
         let mut payload = encode_box_status(&full_status());
-        payload[0] = 3;
+        payload[0] = 4;
         payload.extend_from_slice(&[0xAA, 0xBB]).unwrap();
         let raw = build_raw(ResponseId::BoxStatus as u8, &payload);
         assert_eq!(parse_response(&raw), Ok(Response::BoxStatus(full_status())));
     }
 
     #[test]
+    fn box_status_from_the_second_layout_has_no_features() {
+        let mut payload = encode_box_status(&full_status());
+        payload.truncate(payload.len() - 1);
+        payload[0] = 2;
+        let raw = build_raw(ResponseId::BoxStatus as u8, &payload);
+        let expected = BoxStatus {
+            features: None,
+            ..full_status()
+        };
+        assert_eq!(parse_response(&raw), Ok(Response::BoxStatus(expected)));
+    }
+
+    #[test]
+    fn unknown_features_stay_unknown() {
+        let status = BoxStatus {
+            features: None,
+            ..full_status()
+        };
+        let resp = Response::BoxStatus(status);
+        let decoded = cobs_decode(&encode_response(&resp)).unwrap();
+        assert_eq!(parse_response(&decoded), Ok(resp));
+    }
+
+    #[test]
     fn box_status_from_the_first_layout_has_no_wifi_details() {
         let mut payload = encode_box_status(&full_status());
-        payload.truncate(payload.len() - 7);
+        payload.truncate(payload.len() - 8);
         payload[0] = 1;
         payload[1] &= !FLAG_BSSID;
         let raw = build_raw(ResponseId::BoxStatus as u8, &payload);
         let expected = BoxStatus {
             wifi_security: WifiSecurity::Unknown,
             wifi_bssid: None,
+            features: None,
             ..full_status()
         };
         assert_eq!(parse_response(&raw), Ok(Response::BoxStatus(expected)));
