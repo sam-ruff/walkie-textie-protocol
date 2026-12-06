@@ -111,6 +111,26 @@ fn accumulator_recovers_after_an_oversized_frame() {
     assert_eq!(received.as_deref(), Some(frame.as_slice()));
 }
 
+#[test]
+fn accumulator_reset_discards_a_partial_frame() {
+    // A link drop mid-frame must not leak stale bytes into the next frame.
+    let frame = encode_command(&Command::Reboot);
+    let mut accumulator = FrameAccumulator::default();
+    for &byte in &frame[..frame.len() / 2] {
+        assert!(accumulator.push(byte).is_none());
+    }
+    assert_eq!(accumulator.len(), frame.len() / 2);
+    accumulator.reset();
+    assert!(accumulator.is_empty());
+    let received = frame.iter().find_map(|&byte| accumulator.push(byte));
+    assert_eq!(received.as_deref(), Some(frame.as_slice()));
+    assert_eq!(
+        parse_command(&cobs_decode(&received.unwrap()).unwrap()),
+        Ok(Command::Reboot)
+    );
+    assert!(accumulator.is_empty());
+}
+
 /// Build a CRC-valid raw frame by hand so payloads beyond the codec's own
 /// capacity checks reach the parsers.
 fn raw_frame(id: u8, payload: &[u8]) -> Vec<u8> {
